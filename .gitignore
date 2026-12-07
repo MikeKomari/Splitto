@@ -3,3 +3,5 @@ node_modules/
 SampleData/
 .env
 .env.local
+.env.*
+!.env.example
