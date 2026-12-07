@@ -47,6 +47,15 @@ def decode_image(image_bytes: bytes) -> np.ndarray:
     return img
 
 
+def encode_jpeg_for_vision(image_bytes: bytes, quality: int = 85) -> bytes:
+    """EXIF-orient and downscale uploaded image bytes to compact JPEG for vision LLM fallback."""
+    bgr = decode_image(image_bytes)
+    ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok:
+        raise ImageDecodeError("Failed to encode image as JPEG.")
+    return enc.tobytes()
+
+
 def _order_quad(pts: np.ndarray) -> np.ndarray:
     """Order 4 quad corners clockwise from top-left: [tl, tr, br, bl]."""
     s = pts.sum(axis=1)

@@ -42,7 +42,11 @@ services:
       - "8000:8000"
     environment:
       PORT: "8000"
-      LLM_URL: "http://llm.railway.internal:8080/v1/chat/completions"
+      LLM_URL: "${LLM_URL:-http://llm.railway.internal:8080/v1/chat/completions}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_MODEL: "${LLM_MODEL:-lfm2.5-350m}"
+      LLM_VISION: "${LLM_VISION:-auto}"
+      LLM_RATE_LIMIT: "${LLM_RATE_LIMIT:-30}"
       OMP_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
     # No healthcheck ping dependency against llm — mirrors Railway Serverless cold-wake retry.

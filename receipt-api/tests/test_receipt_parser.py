@@ -11,7 +11,7 @@ import httpx
 import numpy as np
 import pytest
 
-from app.llm_client import LLMClientError, LLM_JSON_SCHEMA, SYSTEM_PROMPT, extract_receipt
+from app.llm_client import LLMClientError, LLM_JSON_SCHEMA, SYSTEM_PROMPT, extract_receipt, resolve_llm_url
 from app.main import create_app
 from app.ocr import ImageDecodeError, decode_image, rotate_boxes
 from app.postprocessor import parse_preprocessed_receipt, reconcile_receipt
@@ -21,6 +21,7 @@ from app.preprocessor import (
     estimate_skew_angle,
     normalize_idr_money,
     preprocess_ocr_boxes,
+    preprocess_ocr_boxes_with_payments,
     strip_payment_footer_noise,
 )
 
@@ -116,6 +117,9 @@ def test_deskew_and_row_clustering_aligns_tilted_receipt() -> None:
         ("Mineral Water 1.500ml | 12.000", "Mineral Water 1.500ml | 12000"),
         ("Sharp Cheddar Burger | 65.000", "Sharp Cheddar Burger | 65000"),
         ("2 x Rp 35.000 | Rp 70.000,-", "2 x 35000 | 70000"),
+        ("PB 1 10% | B.400", "PB 1 10% | 8400"),
+        ("Service | Rp S.500,-", "Service | 5500"),
+        ("B.100 Special Coffee | 25.000", "B.100 Special Coffee | 25000"),
     ],
 )
 def test_idr_money_normalization(raw: str, expected: str) -> None:
@@ -155,6 +159,28 @@ def test_two_line_pos_item_collapse() -> None:
         "Chic BP | 1 x 28500 | 28500",
         "Dori Bites | 2 x 22000 | 44000",
         "SUBTOTAL | 72500",
+    ]
+
+    # Wrapped 2-line dish names stay whole, while store headers and '+' modifiers are never joined.
+    wrapped_lines = [
+        "RESTO PADANG BUNGO PADI",
+        "Cashier : MAYANG",
+        "CABE GARAM CRISPY PORK BELLY",
+        "1x @66000 | 66000",
+        "CHILLI PINEAPPLE FRIED RICE CRISPY",
+        "PORK BELLY",
+        "1x @66000 | 66000",
+        "+Frango Original Sauce",
+        "SMOKED RICE",
+        "1x @18000 | 18000",
+    ]
+    assert collapse_two_line_items(wrapped_lines) == [
+        "RESTO PADANG BUNGO PADI",
+        "Cashier : MAYANG",
+        "CABE GARAM CRISPY PORK BELLY | 1 x 66000 | 66000",
+        "CHILLI PINEAPPLE FRIED RICE CRISPY PORK BELLY | 1 x 66000 | 66000",
+        "+Frango Original Sauce",
+        "SMOKED RICE | 1 x 18000 | 18000",
     ]
 
 
@@ -270,6 +296,144 @@ def test_llm_client_does_not_retry_400_and_skips_empty_text() -> None:
 
     asyncio.run(run())
     assert calls == 1
+
+    # Multiple 503 cold wakes succeed up to LLM_MAX_WAKE_RETRIES, while ReadTimeout fails fast without retry.
+    wake_calls = 0
+    wake_sleeps: list[float] = []
+
+    async def wake_sleep(sec: float) -> None:
+        wake_sleeps.append(sec)
+
+    async def wake_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal wake_calls
+        wake_calls += 1
+        if wake_calls <= 3:
+            return httpx.Response(503, json={"error": {"message": "Loading model"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "items": [{"name": "Tea", "qty": 1, "line_total": 10000}],
+                                    "subtotal": 10000,
+                                    "discount": 0,
+                                    "service_charge": 0,
+                                    "pb1": 0,
+                                    "grand_total": 10000,
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    timeout_calls = 0
+
+    async def timeout_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal timeout_calls
+        timeout_calls += 1
+        raise httpx.ReadTimeout("slow")
+
+    async def run_wake_and_timeout() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wake_handler)) as client:
+            res = await extract_receipt("Tea | 10000", llm_url="http://llm/v1/chat/completions", client=client, sleep=wake_sleep)
+            assert res["grand_total"] == 10000
+        async with httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)) as client:
+            with pytest.raises(LLMClientError):
+                await extract_receipt("Tea | 10000", llm_url="http://llm/v1/chat/completions", client=client, sleep=wake_sleep)
+
+    asyncio.run(run_wake_and_timeout())
+    assert wake_calls == 4 and wake_sleeps == [1.5, 1.5, 1.5]
+    assert timeout_calls == 1
+
+
+def test_azure_openai_headers_url_expansion_and_vision_fallback() -> None:
+    assert (
+        resolve_llm_url("https://myres.openai.azure.com", "gpt-4o-mini")
+        == "https://myres.openai.azure.com/openai/deployments/gpt-4o-mini/chat/completions?api-version=2025-04-01-preview"
+    )
+    assert (
+        resolve_llm_url("https://myres.openai.azure.com/openai/v1/chat/completions", "gpt-4o-mini")
+        == "https://myres.openai.azure.com/openai/v1/chat/completions"
+    )
+
+    seen_headers: list[dict[str, str]] = []
+    seen_bodies: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        # First call simulates a text-only deployment rejecting image_url with HTTP 400 -> auto-downgrade.
+        if len(seen_bodies) == 1 and isinstance(body["messages"][1]["content"], list):
+            return httpx.Response(400, json={"error": {"message": "image_url not supported"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "items": [{"name": "GAO ZI DF", "qty": 5, "line_total": 49995}],
+                                    "subtotal": 49995,
+                                    "discount": 0,
+                                    "service_charge": 2499,
+                                    "pb1": 5249,
+                                    "grand_total": 57743,
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            res = await extract_receipt(
+                "5 @ | 9999\nGAO ZI DF | 49995",
+                llm_url="https://myres.openai.azure.com",
+                api_key="az-secret",
+                model="gpt-4o-mini",
+                image_jpeg=b"\xff\xd8\xffdemo",
+                client=client,
+            )
+            assert res["grand_total"] == 57743
+            # Standard OpenAI-compatible host uses Bearer auth.
+            res2 = await extract_receipt(
+                "GAO ZI DF | 49995",
+                llm_url="https://api.openai.com/v1/chat/completions",
+                api_key="sk-secret",
+                model="gpt-4o-mini",
+                client=client,
+            )
+            assert res2["grand_total"] == 57743
+            # GPT-6 / reasoning deployment sends max_completion_tokens + reasoning_effort and omits temperature.
+            res3 = await extract_receipt(
+                "GAO ZI DF | 49995",
+                llm_url="https://myres.cognitiveservices.azure.com",
+                api_key="az-secret",
+                model="gpt-6-luna",
+                client=client,
+            )
+            assert res3["grand_total"] == 57743
+
+    asyncio.run(run())
+    assert seen_headers[0]["api-key"] == "az-secret"
+    assert "authorization" not in seen_headers[0]
+    assert isinstance(seen_bodies[0]["messages"][1]["content"], list)
+    assert seen_bodies[0]["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert isinstance(seen_bodies[1]["messages"][1]["content"], str)
+    assert seen_headers[2]["authorization"] == "Bearer sk-secret"
+    assert seen_headers[3]["api-key"] == "az-secret"
+    assert seen_bodies[3]["max_completion_tokens"] == 2048
+    assert seen_bodies[3]["reasoning_effort"] == "none"
+    assert "temperature" not in seen_bodies[3] and "max_tokens" not in seen_bodies[3]
 
 
 # --- Reconciliation, tax-inclusive guard, discounts, unit-price fallback ---
@@ -482,6 +646,220 @@ def test_preprocess_and_deterministic_parse_covers_retail_table_and_glitched_lay
     ]
     assert glitched_res["subtotals"]["grand_totals"] == 6000
 
+    # Bare '@unit | total' rows (incl. OCR '@' -> '0' misread, multi-qty, leading qty on name, and '+' modifiers)
+    bare_at = [
+        _box("HALF PERI-PERI CHICKEN", 20, 40, 200),
+        _box("089.000", 40, 70, 70),
+        _box("89.000", 300, 70, 70),
+        _box("+Frango Original Sauce", 40, 100, 180),
+        _box("2 SMOKED RICE", 20, 130, 150),
+        _box("@18.000", 40, 160, 70),
+        _box("36.000", 300, 160, 70),
+        _box("PERI SPICED FRIES", 20, 190, 160),
+        _box("020.000", 40, 220, 70),
+        _box("20.000", 300, 220, 70),
+        _box("Subtotal", 20, 255, 80),
+        _box("145.000", 300, 255, 70),
+        _box("Service (5,00%)", 20, 285, 130),
+        _box("7.250", 310, 285, 60),
+        _box("PB1(10,00%)", 20, 315, 110),
+        _box("15.225", 300, 315, 70),
+        _box("TOTAL", 20, 350, 70),
+        _box("167.475", 300, 350, 70),
+        _box("Paid QRIS", 20, 380, 90),
+        _box("167.475", 300, 380, 70),
+    ]
+    bare_at_res = parse_preprocessed_receipt(preprocess_ocr_boxes(bare_at))
+    assert bare_at_res == {
+        "items": [
+            {"item_id": 1, "item_name": "HALF PERI-PERI CHICKEN", "quantity": 1, "pricePerUnit": 89000},
+            {"item_id": 2, "item_name": "SMOKED RICE", "quantity": 2, "pricePerUnit": 18000},
+            {"item_id": 3, "item_name": "PERI SPICED FRIES", "quantity": 1, "pricePerUnit": 20000},
+        ],
+        "subtotals": {
+            "add_charges": {"PB1": 15225, "service_charge": 7250},
+            "grand_totals": 167475,
+            "discount_percentage": None,
+        },
+    }
+
+    # Curved/bent handheld receipt: top rows tilt ~5.5 deg while bottom rows tilt ~1.5 deg.
+    def _curved_box(text: str, x: float, y: float, w: float, ang_deg: float) -> dict:
+        rad = math.radians(ang_deg)
+        c, s = math.cos(rad), math.sin(rad)
+        # Rotate around (x, y) while shifting y along the local slope from left margin x=20.
+        y_slope = y + (x - 20.0) * math.tan(rad)
+        pts = [
+            [x, y_slope],
+            [x + w * c, y_slope + w * s],
+            [x + w * c - 20.0 * s, y_slope + w * s + 20.0 * c],
+            [x - 20.0 * s, y_slope + 20.0 * c],
+        ]
+        return {"text": text, "box": pts}
+
+    curved = [
+        _curved_box("ES KELAPA MUDA", 20, 100, 140, 5.5),
+        _curved_box("2x @18.000", 20, 128, 100, 5.5),
+        _curved_box("36.000", 360, 128, 70, 5.5),
+        _curved_box("TELUR BARENDO", 20, 156, 140, 5.5),
+        _curved_box("@25.000", 20, 184, 80, 5.5),
+        _curved_box("25.000", 360, 184, 70, 5.5),
+        _curved_box("NASI PUTIH", 20, 320, 110, 1.5),
+        _curved_box("1x @9.000", 20, 348, 90, 1.5),
+        _curved_box("9.000", 360, 348, 60, 1.5),
+        _curved_box("Subtotal", 20, 385, 90, 1.5),
+        _curved_box("70.000", 360, 385, 70, 1.5),
+        _curved_box("Serv 5%", 20, 415, 80, 1.5),
+        _curved_box("3.500", 360, 415, 60, 1.5),
+        _curved_box("PB 1 10%", 20, 445, 90, 1.5),
+        _curved_box("B.350", 360, 445, 60, 1.5),
+        _curved_box("4 Total", 20, 480, 80, 1.5),
+        _curved_box("81.850", 360, 480, 70, 1.5),
+    ]
+    curved_res = parse_preprocessed_receipt(preprocess_ocr_boxes(curved))
+    assert curved_res == {
+        "items": [
+            {"item_id": 1, "item_name": "ES KELAPA MUDA", "quantity": 2, "pricePerUnit": 18000},
+            {"item_id": 2, "item_name": "TELUR BARENDO", "quantity": 1, "pricePerUnit": 25000},
+            {"item_id": 3, "item_name": "NASI PUTIH", "quantity": 1, "pricePerUnit": 9000},
+        ],
+        "subtotals": {
+            "add_charges": {"PB1": 8350, "service_charge": 3500},
+            "grand_totals": 81850,
+            "discount_percentage": None,
+        },
+    }
+
+    # Bowed/arched paper (Prio2-style): left column slopes up (-7 deg), right column slopes down (+6 deg),
+    # while both sit at the same y and middle qty bulges upward.
+    def _local_rot_box(text: str, x: float, y: float, w: float, ang_deg: float) -> dict:
+        rad = math.radians(ang_deg)
+        c, s = math.cos(rad), math.sin(rad)
+        pts = [
+            [x, y],
+            [x + w * c, y + w * s],
+            [x + w * c - 20.0 * s, y + w * s + 20.0 * c],
+            [x - 20.0 * s, y + 20.0 * c],
+        ]
+        return {"text": text, "box": pts}
+
+    arched = [
+        _local_rot_box("Sweet Tea/ICE", 255, 135, 130, -7.0),
+        _local_rot_box("1", 500, 120, 15, 0.0),
+        _local_rot_box("8,000", 635, 135, 65, 6.0),
+        _local_rot_box("Mineral Water", 255, 165, 140, -7.0),
+        _local_rot_box("2", 500, 150, 15, 0.0),
+        _local_rot_box("10,000", 635, 165, 65, 6.0),
+        _local_rot_box("Subtotal", 255, 200, 90, -8.0),
+        _local_rot_box("18,000", 630, 200, 70, 6.5),
+        _local_rot_box("Grand total", 255, 235, 110, -8.0),
+        _local_rot_box("18,000", 630, 235, 70, 6.5),
+    ]
+    arched_res = parse_preprocessed_receipt(preprocess_ocr_boxes(arched))
+    assert arched_res is not None
+    assert [(i["item_name"], i["quantity"], i["pricePerUnit"]) for i in arched_res["items"]] == [
+        ("Sweet Tea/ICE", 1, 8000),
+        ("Mineral Water", 2, 5000),
+    ]
+    assert arched_res["subtotals"]["grand_totals"] == 18000
+
+    # Post-Grand-Total payment lines (both listed TRANSFER/CASH and unlisted bank names like OCBC)
+    # must never become fake items, and are returned as optional payments while Change is excluded.
+    split_pay_boxes = [
+        _box("Nasi Rames", 20, 40, 110),
+        _box("1x @18.000", 20, 70, 90),
+        _box("18.000", 300, 70, 60),
+        _box("Subtotal :", 180, 110, 90),
+        _box("18.000", 300, 110, 60),
+        _box("Service Charge :", 140, 140, 130),
+        _box("900", 320, 140, 40),
+        _box("PB1 :", 210, 170, 60),
+        _box("1.890", 305, 170, 55),
+        _box("Grand Total :", 160, 205, 110),
+        _box("20.790", 300, 205, 60),
+        _box("TRANSFER :", 170, 240, 100),
+        _box("10.000", 300, 240, 60),
+        _box("OCBC :", 200, 270, 70),
+        _box("15.000", 300, 270, 60),
+        _box("Change :", 190, 300, 80),
+        _box("4.210", 305, 300, 55),
+    ]
+    pre_pay, payments = preprocess_ocr_boxes_with_payments(split_pay_boxes)
+    pay_res = parse_preprocessed_receipt(pre_pay)
+    assert pay_res is not None
+    assert [(i["item_name"], i["quantity"], i["pricePerUnit"]) for i in pay_res["items"]] == [("Nasi Rames", 1, 18000)]
+    assert pay_res["subtotals"] == {
+        "add_charges": {"PB1": 1890, "service_charge": 900},
+        "grand_totals": 20790,
+        "discount_percentage": None,
+    }
+    assert payments == [
+        {"method": "TRANSFER", "amount": 10000},
+        {"method": "OCBC", "amount": 15000},
+    ]
+
+    # Gacoan ('x @ 10,000 | 30,000' qty recovery + Grand Total after Pembulatan preferred over Total Bill)
+    gacoan_boxes = [
+        _box("MIE GACOAN LV 1 (Bks)", 20, 40, 180),
+        _box("x @ 10,000", 20, 70, 90),
+        _box("30,000", 300, 70, 60),
+        _box("Sub Total", 180, 110, 80),
+        _box("30,000", 300, 110, 60),
+        _box("Pajak 10%", 180, 140, 80),
+        _box("3,050", 300, 140, 60),
+        _box("Total Bill", 180, 175, 80),
+        _box("33,050", 300, 175, 60),
+        _box("Pembulatan", 170, 205, 90),
+        _box("-50", 320, 205, 40),
+        _box("Grand Total", 160, 235, 100),
+        _box("33,000", 300, 235, 60),
+    ]
+    gacoan_res = parse_preprocessed_receipt(preprocess_ocr_boxes(gacoan_boxes))
+    assert gacoan_res == {
+        "items": [{"item_id": 1, "item_name": "MIE GACOAN LV 1 (Bks)", "quantity": 3, "pricePerUnit": 10000}],
+        "subtotals": {
+            "add_charges": {"PB1": 3050, "service_charge": 0},
+            "grand_totals": 33000,
+            "discount_percentage": None,
+        },
+    }
+
+    # Imperial Kitchen (qty @ / qty 8 above priced items, SC 5%(Rp): service charge, Pay Amount payment)
+    imperial_boxes = [
+        _box("5 @", 20, 40, 40),
+        _box("9,999", 140, 40, 55),
+        _box("GAO ZI DF", 40, 70, 110),
+        _box("49,995", 300, 70, 60),
+        _box("2 8", 20, 100, 40),
+        _box("9,999", 140, 100, 55),
+        _box("LMP AYM JMR DF", 40, 130, 140),
+        _box("19,998", 300, 130, 60),
+        _box("Sub Total(Rp):", 120, 170, 120),
+        _box("69,993", 300, 170, 60),
+        _box("SC 5%(Rp):", 140, 200, 100),
+        _box("3,500", 300, 200, 60),
+        _box("Pb1 10%(Rp):", 125, 230, 115),
+        _box("7,349", 300, 230, 60),
+        _box("Total(Rp):", 140, 260, 100),
+        _box("80,842", 300, 260, 60),
+        _box("Pay Amount :", 120, 295, 115),
+        _box("80,842", 300, 295, 60),
+    ]
+    pre_imp, imp_pay = preprocess_ocr_boxes_with_payments(imperial_boxes)
+    imp_res = parse_preprocessed_receipt(pre_imp)
+    assert imp_res == {
+        "items": [
+            {"item_id": 1, "item_name": "GAO ZI DF", "quantity": 5, "pricePerUnit": 9999},
+            {"item_id": 2, "item_name": "LMP AYM JMR DF", "quantity": 2, "pricePerUnit": 9999},
+        ],
+        "subtotals": {
+            "add_charges": {"PB1": 7349, "service_charge": 3500},
+            "grand_totals": 80842,
+            "discount_percentage": None,
+        },
+    }
+    assert imp_pay == [{"method": "Pay Amount", "amount": 80842}]
+
     # Unreconciled receipt must return None so /parse-receipt falls back to the LLM
     assert parse_preprocessed_receipt("Iced Latte | 1 x 35000 | 35000\nGrand Total | 99000") is None
 
@@ -575,11 +953,13 @@ def test_parse_receipt_endpoint_end_to_end_and_errors() -> None:
 
                 ok = await client.post("/parse-receipt", files={"file": ("r.jpg", b"fakejpg", "image/jpeg")})
                 assert ok.status_code == 200
-                assert ok.json()["subtotals"] == {
+                body = ok.json()
+                assert body["subtotals"] == {
                     "add_charges": {"PB1": 7350, "service_charge": 3500},
                     "grand_totals": 80850,
                     "discount_percentage": None,
                 }
+                assert body["payments"] == [{"method": "QRIS", "amount": 80850}]
                 assert seen_texts == []  # reconciled deterministically without waking llm
 
                 # Validation guards
@@ -619,3 +999,50 @@ def test_parse_receipt_endpoint_end_to_end_and_errors() -> None:
                     assert r.status_code == expected
 
     asyncio.run(run_errors())
+
+    # Concurrent /parse-receipt uploads must serialize OCR (max_in_flight == 1) to stay under 512 MiB RAM.
+    import threading
+    import time
+
+    in_flight = 0
+    max_in_flight = 0
+    lock = threading.Lock()
+
+    def slow_ocr(_: bytes) -> list[dict]:
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        time.sleep(0.08)
+        with lock:
+            in_flight -= 1
+        return boxes
+
+    app_serial = create_app(ocr_fn=slow_ocr, extract_fn=fake_extract)
+
+    async def run_concurrent() -> None:
+        async with app_serial.router.lifespan_context(app_serial):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_serial), base_url="http://test"
+            ) as client:
+                r1, r2 = await asyncio.gather(
+                    client.post("/parse-receipt", files={"file": ("a.jpg", b"1", "image/jpeg")}),
+                    client.post("/parse-receipt", files={"file": ("b.jpg", b"2", "image/jpeg")}),
+                )
+                assert r1.status_code == 200 and r2.status_code == 200
+
+    asyncio.run(run_concurrent())
+    assert max_in_flight == 1
+
+    # Per-IP fallback rate limit returns 429 on fallback abuse while leaving fast-path scans unlimited.
+    app_rl = create_app(ocr_fn=lambda _: unreconciled_boxes, extract_fn=fake_extract, llm_rate_limit=1)
+
+    async def run_rl() -> None:
+        async with app_rl.router.lifespan_context(app_rl):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_rl), base_url="http://test") as client:
+                r1 = await client.post("/parse-receipt", files={"file": ("a.jpg", b"1", "image/jpeg")})
+                r2 = await client.post("/parse-receipt", files={"file": ("b.jpg", b"2", "image/jpeg")})
+                assert r1.status_code == 200
+                assert r2.status_code == 429
+
+    asyncio.run(run_rl())

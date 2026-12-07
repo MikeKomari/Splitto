@@ -9,9 +9,10 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 _NON_ITEM_NAME_RE = re.compile(
-    r"(?i)^(?:sub\s*-?\s*total|grand\s*total|total(?:\s+(?:bill|belanja|bayar|paid|item))?|"
-    r"pajak|pb\s*1|pb|ppn|dpp|tax|service(?:\s+charge)?|pembulatan|rounding|"
-    r"disc(?:ount)?|diskon|potongan|voucher|cash|tunai|qris|change|kembali(?:an)?|terima\s*kasih)$"
+    r"(?i)^(?:sub\s*-?\s*total|grand\s*total|net\s*total|total(?:\s+(?:bill|belanja|bayar|paid|item|akhir))?|"
+    r"pajak|pb\s*[1il]|pb|ppn|dpp|tax|vat|gst|s\.?c\.?|service(?:\s+charge)?|serv|srv|svc|biaya\s+layanan|pembulatan|rounding|"
+    r"disc(?:ount)?|diskon|potongan|voucher|promo|cash|tunai|qris|change|kembali(?:an)?|terima\s*kasih|tarimo\s*kasih)"
+    r"(?:\s*\(rp\))?\s*:?$"
 )
 _PARSED_ITEM_RE = re.compile(r"^(.+?)\s*\|\s*(\d+(?:\.\d+)?)\s+x\s+(\d+)\s*\|\s*(\d+)\s*$")
 _PARSED_SUMMARY_RE = re.compile(r"^(.+?)\s*\|\s*(-?\d+)\s*$")
@@ -143,6 +144,7 @@ def parse_preprocessed_receipt(text: str) -> dict[str, Any] | None:
     service_charge = 0
     pb1 = 0
     grand_total = 0
+    explicit_grand = 0
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -158,18 +160,22 @@ def parse_preprocessed_receipt(text: str) -> dict[str, Any] | None:
         if not m_sum:
             return None
         lbl, val = m_sum.group(1).strip().lower(), int(m_sum.group(2))
-        if val < 0 or re.search(r"\b(?:disc|diskon|potongan|voucher|promo|pb)\b", lbl) and "pb1" not in lbl:
+        if val < 0 or re.search(r"\b(?:disc|diskon|potongan|voucher|promo|pb)\b", lbl) and not re.search(r"\bpb\s*[1il]\b", lbl):
             discount += abs(val)
         elif re.search(r"sub\s*-?\s*total", lbl):
             subtotal = val
-        elif re.search(r"\b(?:service|svc|serv)\b|biaya\s+layanan", lbl):
+        elif re.search(r"^\s*s\.?c\.?\b|\b(?:service|svc|serv|srv)\b|biaya\s+layanan", lbl):
             service_charge += max(0, val)
-        elif re.search(r"\b(?:pb\s*1|ppn|pajak|tax)\b", lbl):
+        elif re.search(r"\b(?:pb\s*[1il]|ppn|pajak|tax|vat|gst)\b", lbl):
             pb1 += max(0, val)
-        elif re.search(r"grand\s*total|\btotal\b|tagihan|jumlah\s+bayar", lbl):
+        elif re.search(r"(?:grand|net)\s*total", lbl):
+            explicit_grand = max(explicit_grand, val)
+        elif re.search(r"\btotal\b|tagihan|jumlah\s+bayar", lbl):
             grand_total = max(grand_total, val)
         else:
             return None
+
+    grand_total = explicit_grand or grand_total
 
     if not items or (subtotal <= 0 and grand_total <= 0):
         return None
