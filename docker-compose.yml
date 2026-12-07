@@ -1,0 +1,56 @@
+# Local two-service stack mirroring the Railway deployment:
+# - Service A (llm): Private-only llama.cpp server (no host ports published)
+# - Service B (receipt-api): Public HTTP API on :8000 reaching llm over private DNS alias
+#
+# Usage:
+#   docker compose up --build
+#   curl -F "file=@model/SampleData/IMG_0663.JPG" http://localhost:8000/parse-receipt
+
+services:
+  llm:
+    build:
+      context: ./llm
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    mem_limit: 512m
+    # No host ports published — mirrors Railway private-only service (no public domain).
+    command:
+      - "-m"
+      - "/models/model.gguf"
+      - "--host"
+      - "::"
+      - "--port"
+      - "8080"
+      - "--ctx-size"
+      - "2048"
+      - "--threads"
+      - "1"
+      - "--parallel"
+      - "1"
+    networks:
+      railway-private:
+        aliases:
+          - llm.railway.internal
+
+  receipt-api:
+    build:
+      context: ./receipt-api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    mem_limit: 512m
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      LLM_URL: "http://llm.railway.internal:8080/v1/chat/completions"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    # No healthcheck ping dependency against llm — mirrors Railway Serverless cold-wake retry.
+    depends_on:
+      - llm
+    networks:
+      - railway-private
+
+networks:
+  railway-private:
+    driver: bridge

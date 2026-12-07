@@ -43,7 +43,6 @@ export const RequestSplitBill: RequestHandler[] = [
       }
       const imageBuffer = await fs.readFile(file.path);
       const base64Image = imageBuffer.toString("base64");
-      // mimetype is already "image/jpeg"; the old code produced "data:image/image/jpeg".
       const imageDataUrl = `data:${file.mimetype};base64,${base64Image}`;
       const response = await openai.chat.completions.create({
         model: "gpt-4o-mini",
@@ -89,7 +88,6 @@ export const RequestSplitBill: RequestHandler[] = [
             ],
           },
         ],
-        // Extraction, not creativity: deterministic output parses reliably.
         temperature: 0,
         max_tokens: 2048,
         top_p: 1,

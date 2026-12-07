@@ -28,7 +28,7 @@ const env = (k: string) => (typeof process !== "undefined" ? process.env[k]?.tri
 
 export function scanConfig() {
   const key = env("LLM_API_KEY");
-  const raw = env("SCAN_MODE") as ScanMode | undefined;
+  const raw = env("SCAN_MODE");
   const mode: ScanMode = !key ? "ocr" : raw === "ocr" || raw === "llm" || raw === "auto" ? raw : "auto";
   return {
     enabled: !!key && mode !== "ocr",

@@ -81,12 +81,14 @@ export default function Landing() {
                 <NightIllustration />
               </div>
               <div className="space-y-2 bg-surface p-4">
-                {[
-                  ["Nathan", "Rp 88.935", 64],
-                  ["Michele", "Rp 52.310", 65],
-                  ["Jugram", "Rp 92.065", 8],
-                ].map(([name, amount, avatar]) => (
-                  <div key={name as string} className="flex items-center gap-3 rounded-[12px] border border-border p-2">
+                {(
+                  [
+                    ["Nathan", "Rp 88.935", 64],
+                    ["Michele", "Rp 52.310", 65],
+                    ["Jugram", "Rp 92.065", 8],
+                  ] as const
+                ).map(([name, amount, avatar]) => (
+                  <div key={name} className="flex items-center gap-3 rounded-[12px] border border-border p-2">
                     <img src={`${import.meta.env.BASE_URL}profile/profile1/${avatar}.png`} alt="" className="h-9 w-9 rounded-[10px] bg-[var(--tile-1)]" />
                     <span className="flex-1 text-[14px] font-semibold">{name}</span>
                     <span className="text-[14px] font-semibold tabular">{amount}</span>
