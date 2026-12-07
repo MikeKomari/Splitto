@@ -24,3 +24,9 @@ dist-ssr
 *.sw?
 
 .env
+
+# Copied from node_modules by scripts/copy-ocr-assets.mjs
+public/ocr/
+dist-artifact/
+.vercel
+.env*
